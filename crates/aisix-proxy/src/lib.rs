@@ -56,6 +56,7 @@ mod error_translate;
 mod estimate_pool;
 mod form_body;
 pub use estimate_pool::configure as configure_estimate_pool;
+pub use token_estimate::preload as preload_tokenizer;
 mod gemini;
 #[cfg(test)]
 mod guardrail_blocked_telemetry;

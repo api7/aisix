@@ -622,6 +622,8 @@ where
 /// Factored out of `main` so the integration tests can drive the full
 /// startup with a real config struct and still use `#[tokio::test]`.
 async fn run(mut cfg: Config) -> anyhow::Result<()> {
+    // First, so that it is done as early as possible. Nothing waits for it.
+    aisix_proxy::preload_tokenizer();
     #[cfg(unix)]
     if cfg.resources_file.is_none() {
         ignore_sighup();
