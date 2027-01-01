@@ -714,11 +714,12 @@ pub async fn speech(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
             let mid_event = is_event_stream.then(Arc::<std::sync::atomic::AtomicBool>::default);
-            let relayed = relay_bytes(
+            let relayed = relay_bytes_inner(
                 body,
                 read_timeout,
                 expected_len,
                 mid_event.clone(),
+                is_event_stream,
                 move |outcome| {
                     if let Some(failure) = &outcome.failure {
                         failure.count_against(&state_c, &model_id, attempt_started);
@@ -749,7 +750,7 @@ pub async fn speech(
                             outcome.failure.as_ref(),
                         ),
                         started.elapsed(),
-                        &UsageStats::default(),
+                        &outcome.usage.unwrap_or_default(),
                         // TTS is billed per input character, not by the length
                         // of the audio it produced — no duration cost basis here.
                         0.0,
@@ -1119,11 +1120,20 @@ async fn read_held_transcript(
 }
 
 /// Whether an upstream response is an SSE stream.
+///
+/// Matches the exact media type `text/event-stream` case-insensitively before
+/// any parameters, rejecting prefix collisions such as `text/event-streaming`.
 fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("text/event-stream"))
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    values.next().is_none()
+        && value.to_str().ok().is_some_and(|value| {
+            value.split(';').next().is_some_and(|media_type| {
+                media_type.trim().eq_ignore_ascii_case("text/event-stream")
+            })
+        })
 }
 
 /// What the relayed transcription stream observed by the time it ended.
@@ -1260,6 +1270,183 @@ impl<F: FnOnce(StreamedTranscript)> Drop for TranscriptGuard<F> {
 pub(crate) fn relay_bytes<S, F>(
     upstream: S,
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
+    expected_len: Option<u64>,
+    // Set for an event stream, whose error events are read off a copy: says
+    // whether what went out so far ends inside an event.
+    mid_event: Option<Arc<std::sync::atomic::AtomicBool>>,
+    on_complete: F,
+) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
+where
+    S: futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+    F: FnOnce(StreamedTranscript) + Send + 'static,
+{
+    relay_bytes_inner(
+        upstream,
+        read_timeout,
+        expected_len,
+        mid_event,
+        false,
+        on_complete,
+    )
+}
+
+/// Preserve the dedicated speech decoder's usage while retaining the
+/// event-stream relay's error and duration observations.
+fn observe_relay_transcript_events(
+    observed: &mut StreamedTranscript,
+    events: &[aisix_gateway::SseEvent],
+    observe_speech_sse: bool,
+) {
+    if observe_speech_sse {
+        let speech_usage = observed.usage.take();
+        observe_transcript_events(observed, events, 0);
+        observed.usage = speech_usage;
+    } else {
+        observe_transcript_events(observed, events, 0);
+    }
+}
+
+fn observe_speech_events(observed: &mut StreamedTranscript, events: &[aisix_gateway::SseEvent]) {
+    for value in events.iter().filter_map(transcript_event_value) {
+        if let Some(usage) = speech_done_usage(&value) {
+            observed.usage = Some(match &observed.usage {
+                Some(previous) => previous.max_fieldwise(&usage),
+                None => usage,
+            });
+        }
+    }
+}
+
+/// Bounded SSE frame decoder for `/v1/audio/speech` relays.
+///
+/// Unlike [`aisix_gateway::SseDecoder`], an oversized frame (such as a large
+/// base64 `speech.audio.delta`) is skipped without permanently disabling the
+/// decoder, so a subsequent small `speech.audio.done` frame still records
+/// token usage while keeping buffered bytes bounded to `max_frame_bytes`.
+struct SpeechSseDecoder {
+    max_frame_bytes: usize,
+    buf: Vec<u8>,
+    skipping_oversized: bool,
+    line_start: bool,
+    // The previous chunk ended in CR within a frame: a following LF belongs to that line ending.
+    trailing_cr: bool,
+    // A completed frame ended in CR at a chunk boundary; discard an optional following LF.
+    frame_ended_in_cr: bool,
+}
+
+impl SpeechSseDecoder {
+    fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            max_frame_bytes,
+            buf: Vec::new(),
+            skipping_oversized: false,
+            line_start: true,
+            trailing_cr: false,
+            frame_ended_in_cr: false,
+        }
+    }
+
+    fn next_frame_end(&mut self, bytes: &[u8]) -> Option<usize> {
+        let mut from = 0;
+        if std::mem::take(&mut self.trailing_cr) {
+            from = usize::from(bytes.first() == Some(&b'\n'));
+        }
+        while let Some(at) = bytes[from..].iter().position(|&b| b == b'\r' || b == b'\n') {
+            let blank = self.line_start && at == 0;
+            self.line_start = true;
+            from += at + 1;
+            if bytes[from - 1] == b'\r' {
+                // A CR already ends the blank line. Complete the frame before
+                // any optional trailing LF so split and unsplit CRLF frames
+                // share identical cap accounting and record immediately.
+                if blank {
+                    self.frame_ended_in_cr = true;
+                    return Some(from);
+                }
+                if from == bytes.len() {
+                    self.trailing_cr = true;
+                    return None;
+                }
+                from += usize::from(bytes[from] == b'\n');
+            }
+            if blank {
+                return Some(from);
+            }
+        }
+        if from < bytes.len() {
+            self.line_start = false;
+        }
+        None
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> Vec<aisix_gateway::SseEvent> {
+        let mut events = Vec::new();
+        while !bytes.is_empty() {
+            if std::mem::take(&mut self.frame_ended_in_cr) && bytes[0] == b'\n' {
+                bytes = &bytes[1..];
+                continue;
+            }
+            match self.next_frame_end(bytes) {
+                Some(end) => {
+                    let part = &bytes[..end];
+                    bytes = &bytes[end..];
+                    self.line_start = true;
+                    if self.skipping_oversized {
+                        self.skipping_oversized = false;
+                        continue;
+                    }
+                    if self.buf.len() + part.len() > self.max_frame_bytes {
+                        tracing::warn!(
+                            limit = self.max_frame_bytes,
+                            "speech stream: skipping oversized SSE frame"
+                        );
+                        self.buf.clear();
+                        continue;
+                    }
+                    let decoded = if self.buf.is_empty() {
+                        aisix_gateway::sse::decode_event(part)
+                    } else {
+                        self.buf.extend_from_slice(part);
+                        let ev = aisix_gateway::sse::decode_event(&self.buf);
+                        self.buf.clear();
+                        ev
+                    };
+                    if let Some(ev) = decoded {
+                        events.push(ev);
+                    }
+                }
+                None => {
+                    if !self.skipping_oversized {
+                        if self.buf.len() + bytes.len() > self.max_frame_bytes {
+                            tracing::warn!(
+                                limit = self.max_frame_bytes,
+                                "speech stream: skipping oversized SSE frame"
+                            );
+                            self.buf.clear();
+                            self.skipping_oversized = true;
+                        } else {
+                            self.buf.extend_from_slice(bytes);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn finish(&mut self) -> Option<aisix_gateway::SseEvent> {
+        if self.skipping_oversized || self.buf.is_empty() {
+            self.buf.clear();
+            return None;
+        }
+        let buf = std::mem::take(&mut self.buf);
+        aisix_gateway::sse::decode_event(&buf)
+    }
+}
+fn relay_bytes_inner<S, F>(
+    upstream: S,
+    read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     // The `Content-Length` relayed to the caller, if any. The server stops
     // polling a sized body once that many bytes are written, so the relay
     // never sees its own end: reaching the length IS the end.
@@ -1267,6 +1454,8 @@ pub(crate) fn relay_bytes<S, F>(
     // Set for an event stream, whose error events are read off a copy: says
     // whether what went out so far ends inside an event.
     mid_event: Option<Arc<std::sync::atomic::AtomicBool>>,
+    // Whether to read token usage from speech SSE events.
+    observe_speech_sse: bool,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
@@ -1283,6 +1472,8 @@ where
         let mut guard = TranscriptGuard {
             slot: Some((on_complete, StreamedTranscript::default())),
         };
+        let mut speech_decoder = observe_speech_sse
+            .then(|| SpeechSseDecoder::new(aisix_gateway::sse::MAX_SSE_FRAME_BYTES));
         let mut decoder = mid_event.as_ref().map(|_| {
             aisix_gateway::SseDecoder::new()
         });
@@ -1291,13 +1482,17 @@ where
         while let Some(item) = upstream.next().await {
             match &item {
                 Ok(bytes) => {
+                    if let Some(d) = speech_decoder.as_mut() {
+                        let events = d.feed(bytes.as_ref());
+                        observe_speech_events(guard.observed(), &events);
+                    }
                     relayed += bytes.len() as u64;
                     if expected_len.is_some_and(|len| relayed >= len) {
                         guard.observed().reached_end = true;
                     }
                     if let (Some(d), Some(mid_event)) = (&mut decoder, &mid_event) {
                         if let Ok(events) = d.feed(bytes.as_ref()) {
-                            observe_transcript_events(guard.observed(), &events, 0);
+                            observe_relay_transcript_events(guard.observed(), &events, observe_speech_sse);
                         }
                         mid_event.store(!d.at_frame_boundary(), std::sync::atomic::Ordering::Relaxed);
                     }
@@ -1309,8 +1504,13 @@ where
             }
             yield item.map_err(Into::into);
         }
+        if let Some(mut d) = speech_decoder.take() {
+            if let Some(event) = d.finish() {
+                observe_speech_events(guard.observed(), std::slice::from_ref(&event));
+            }
+        }
         if let Some(Ok(Some(event))) = decoder.map(|mut d| d.finish()) {
-            observe_transcript_events(guard.observed(), &[event], 0);
+            observe_relay_transcript_events(guard.observed(), &[event], observe_speech_sse);
         }
         let stalled = read_timeout.fired();
         if let Some(e) = &stalled {
@@ -3616,6 +3816,70 @@ fn extract_token_usage(body: &Value) -> Option<UsageStats> {
     })
 }
 
+/// Extract token usage from a `/v1/audio/speech` SSE `speech.audio.done` event.
+///
+/// Maps `input_tokens` to prompt tokens, `output_tokens` to completion tokens
+/// and `completion_audio_tokens`, and `total_tokens` to `upstream_total_tokens`.
+pub(crate) fn speech_done_usage(event: &Value) -> Option<UsageStats> {
+    if event.get("type").and_then(Value::as_str) != Some("speech.audio.done") {
+        return None;
+    }
+    let mut usage = extract_token_usage(event)?;
+    if usage.modality.completion_audio_tokens.is_none() {
+        usage.modality.completion_audio_tokens = Some(usage.completion_tokens);
+    }
+    Some(usage)
+}
+
+/// Stream reader for relayed `/v1/audio/speech` SSE responses on passthrough
+/// routes. Speech tokens are recorded for billing and observability, and do
+/// not count toward TPM.
+#[derive(Default)]
+pub(crate) struct SpeechStreamReader {
+    usage: Option<UsageStats>,
+}
+
+impl SpeechStreamReader {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::token_estimate::StreamReader for SpeechStreamReader {
+    fn observe(&mut self, event: &Value) -> bool {
+        if let Some(usage) = speech_done_usage(event) {
+            self.usage = Some(match &self.usage {
+                Some(previous) => previous.max_fieldwise(&usage),
+                None => usage,
+            });
+            return true;
+        }
+        event
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("speech.audio."))
+    }
+
+    fn reported(&self) -> bool {
+        self.usage.is_some()
+    }
+
+    async fn count_ahead(&mut self, _delivered: bool) {}
+
+    fn settle(
+        self: Box<Self>,
+        _delivered: bool,
+        _estimate: bool,
+    ) -> crate::token_estimate::AnswerRecord {
+        crate::token_estimate::AnswerRecord {
+            usage: self.usage.unwrap_or_default(),
+            charged_tokens: 0,
+            ..Default::default()
+        }
+    }
+}
+
 /// Audio length in seconds as the upstream reported it.
 ///
 /// OpenAI's transcription object has two shapes: the default `json` format
@@ -5515,6 +5779,337 @@ mod tests {
         assert_eq!(event.completion_tokens, 0);
         assert_eq!(event.model_id, "m-2");
         assert_eq!(event.inbound_protocol, "openai");
+    }
+
+    #[tokio::test]
+    async fn speech_sse_emits_token_usage_from_audio_done_event() {
+        let upstream = MockServer::builder().start().await;
+        let sse_body = concat!(
+            "event: speech.audio.delta\n",
+            "data: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\n",
+            "event: speech.audio.done\n",
+            "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/speech"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(tts_model("my-tts"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = build_app_with_sink(snap, tx);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"my-tts","input":"Hello","voice":"alloy","stream_format":"sse"}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), 65536).await.unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+            .await
+            .expect("speech SSE must emit a UsageEvent")
+            .expect("usage_sink sender dropped");
+        assert_eq!(event.prompt_tokens, 3);
+        assert_eq!(event.completion_tokens, 38);
+        assert_eq!(event.total_tokens, 41);
+        assert_eq!(event.modality_tokens.completion_audio_tokens, Some(38));
+    }
+
+    #[test]
+    fn is_event_stream_matches_case_insensitively_and_rejects_prefixes() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            "TEXT/EVENT-STREAM; charset=utf-8".parse().unwrap(),
+        );
+        assert!(super::is_event_stream(&h));
+
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            "text/event-streaming".parse().unwrap(),
+        );
+        assert!(!super::is_event_stream(&h));
+    }
+
+    #[test]
+    fn speech_sse_decoder_resumes_after_oversized_delta_frame() {
+        let mut decoder = super::SpeechSseDecoder::new(256);
+        let big_audio = "A".repeat(1024);
+        let stream = format!(
+            "event: speech.audio.delta\ndata: {{\"type\":\"speech.audio.delta\",\"audio\":\"{big_audio}\"}}\n\n\
+event: speech.audio.done\ndata: {{\"type\":\"speech.audio.done\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}}}\n\n"
+        );
+        let mut observed = super::StreamedTranscript::default();
+        for chunk in stream.as_bytes().chunks(64) {
+            let events = decoder.feed(chunk);
+            super::observe_speech_events(&mut observed, &events);
+        }
+        if let Some(ev) = decoder.finish() {
+            super::observe_speech_events(&mut observed, std::slice::from_ref(&ev));
+        }
+        let usage = observed
+            .usage
+            .expect("terminal speech.audio.done usage must survive an oversized delta frame");
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 38);
+        assert_eq!(usage.upstream_total_tokens, 41);
+        assert_eq!(usage.modality.completion_audio_tokens, Some(38));
+    }
+
+    #[tokio::test]
+    async fn speech_sse_records_terminal_usage_when_relay_drops_after_cr_or_crlf() {
+        use futures::StreamExt as _;
+
+        let event = "event: speech.audio.done\rdata: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}";
+        let data = "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}";
+        let cases: Vec<Vec<String>> = vec![
+            vec![format!("{event}\r\r")],
+            vec![format!("{data}\r\n\r\n")],
+            vec![format!("{data}\r"), "\n".into(), "\r".into(), "\n".into()],
+            vec![format!("{data}\n"), "\r".into(), "\n".into()],
+        ];
+        for chunks in cases {
+            let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = recorded.clone();
+            let upstream = futures::stream::iter(
+                chunks
+                    .clone()
+                    .into_iter()
+                    .map(|chunk| Ok(super::Bytes::from(chunk))),
+            )
+            // Keep the upstream open: dropping the client must not depend on
+            // end-of-stream finalization to record usage.
+            .chain(futures::stream::pending());
+            let mut relay = Box::pin(super::relay_bytes_inner(
+                upstream,
+                Default::default(),
+                None,
+                None,
+                true,
+                move |observed| sink.lock().unwrap().push(observed),
+            ));
+            for chunk in &chunks {
+                let received = relay.next().await.expect("relayed chunk").unwrap();
+                assert_eq!(received.as_ref(), chunk.as_bytes());
+            }
+            assert!(recorded.lock().unwrap().is_empty());
+            drop(relay);
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(!recorded[0].reached_end);
+            let usage = recorded[0]
+                .usage
+                .as_ref()
+                .expect("terminal usage must be recorded before dropping the relay");
+            assert_eq!(usage.prompt_tokens, 3);
+            assert_eq!(usage.completion_tokens, 38);
+            assert_eq!(usage.upstream_total_tokens, 41);
+        }
+    }
+
+    #[test]
+    fn speech_sse_decoder_consumes_split_crlf_without_extra_frames() {
+        use aisix_gateway::SseEvent;
+
+        for first in ["\n", "\r", "\r\n"] {
+            for second in ["\n", "\r", "\r\n"] {
+                if first == "\r" && second == "\n" {
+                    // Together these form a single CRLF, not a blank line.
+                    continue;
+                }
+                let stream = format!("data: one{first}{second}data: two{first}{second}");
+                let terminator_end = "data: one".len() + first.len() + second.len();
+                for split in 0..=stream.len() {
+                    let mut decoder = super::SpeechSseDecoder::new(1024);
+                    let mut events = decoder.feed(&stream.as_bytes()[..split]);
+                    if split >= terminator_end {
+                        assert_eq!(
+                            events.first(),
+                            Some(&SseEvent::Data("one".into())),
+                            "stream {stream:?}, split {split}"
+                        );
+                    }
+                    assert!(decoder.feed(b"").is_empty());
+                    events.extend(decoder.feed(&stream.as_bytes()[split..]));
+                    assert_eq!(
+                        events,
+                        vec![SseEvent::Data("one".into()), SseEvent::Data("two".into()),],
+                        "stream {stream:?}, split {split}"
+                    );
+                    assert!(decoder.finish().is_none());
+                }
+            }
+        }
+
+        let mut decoder = super::SpeechSseDecoder::new(1024);
+        assert_eq!(
+            decoder.feed(b"data: one\r\r"),
+            vec![SseEvent::Data("one".into())]
+        );
+        assert!(decoder.feed(b"").is_empty());
+        assert!(decoder.feed(b"\n").is_empty());
+        assert!(
+            decoder.buf.is_empty(),
+            "the LF of a split CRLF belongs to the previous frame"
+        );
+        assert!(decoder.feed(b"data: two\r").is_empty());
+        assert!(decoder.feed(b"\n").is_empty());
+        assert_eq!(decoder.feed(b"\n"), vec![SseEvent::Data("two".into())]);
+    }
+
+    #[test]
+    fn speech_sse_decoder_frame_cap_consistent_across_crlf_and_cr_boundaries() {
+        use aisix_gateway::SseEvent;
+
+        let crlf_frame = b"data: one\r\n\r\n";
+        let crlf_cap = crlf_frame.len() - 1; // bytes through terminating CR
+
+        // Unsplit CRLF at cap
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap);
+        assert_eq!(decoder.feed(crlf_frame), vec![SseEvent::Data("one".into())]);
+        assert!(decoder.buf.is_empty());
+
+        // Split CRLF at cap (LF in next chunk)
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap);
+        assert_eq!(
+            decoder.feed(&crlf_frame[..crlf_cap]),
+            vec![SseEvent::Data("one".into())]
+        );
+        assert!(decoder.feed(&crlf_frame[crlf_cap..]).is_empty());
+        assert!(decoder.buf.is_empty());
+
+        // Unsplit & split CRLF over cap by 1 byte
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap - 1);
+        assert!(decoder.feed(crlf_frame).is_empty());
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap - 1);
+        assert!(decoder.feed(&crlf_frame[..crlf_cap]).is_empty());
+        assert!(decoder.feed(&crlf_frame[crlf_cap..]).is_empty());
+
+        // Bare-CR frame at exact cap and over cap by 1 byte
+        let bare_cr_frame = b"data: one\r\r";
+        let mut decoder = super::SpeechSseDecoder::new(bare_cr_frame.len());
+        assert_eq!(
+            decoder.feed(bare_cr_frame),
+            vec![SseEvent::Data("one".into())]
+        );
+        let mut decoder = super::SpeechSseDecoder::new(bare_cr_frame.len() - 1);
+        assert!(decoder.feed(bare_cr_frame).is_empty());
+    }
+
+    #[tokio::test]
+    async fn speech_sse_uppercase_content_type_emits_token_usage() {
+        let upstream = MockServer::builder().start().await;
+        let sse_body = concat!(
+            "event: speech.audio.done\n",
+            "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":5,\"output_tokens\":20,\"total_tokens\":25}}\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/speech"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse_body, "TEXT/EVENT-STREAM; charset=utf-8"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let snap = new_snap(&upstream.uri());
+        snap.models.insert(tts_model("my-tts"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let app = build_app_with_sink(snap, tx);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"my-tts","input":"Hello","voice":"alloy","stream_format":"sse"}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        to_bytes(resp.into_body(), 65536).await.unwrap();
+
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+            .await
+            .expect("speech SSE must emit a UsageEvent")
+            .expect("usage_sink sender dropped");
+        assert_eq!(event.prompt_tokens, 5);
+        assert_eq!(event.completion_tokens, 20);
+        assert_eq!(event.total_tokens, 25);
+        assert_eq!(event.modality_tokens.completion_audio_tokens, Some(20));
+    }
+    #[test]
+    fn speech_done_usage_maps_fields_and_ignores_other_events() {
+        let done = serde_json::json!({
+            "type": "speech.audio.done",
+            "usage": {"input_tokens": 3, "output_tokens": 38, "total_tokens": 41}
+        });
+        let usage = super::speech_done_usage(&done).unwrap();
+        assert_eq!(usage.prompt_tokens, 3);
+        assert_eq!(usage.completion_tokens, 38);
+        assert_eq!(usage.upstream_total_tokens, 41);
+        assert_eq!(usage.modality.completion_audio_tokens, Some(38));
+
+        let delta = serde_json::json!({
+            "type": "speech.audio.delta",
+            "audio": "AAAA"
+        });
+        assert_eq!(super::speech_done_usage(&delta), None);
+    }
+
+    #[test]
+    fn speech_stream_reader_accumulates_fieldwise_max_without_charging_tokens() {
+        use crate::token_estimate::StreamReader;
+
+        let done = |input: u32, output: u32, total: u32| {
+            serde_json::json!({
+                "type": "speech.audio.done",
+                "usage": {"input_tokens": input, "output_tokens": output, "total_tokens": total}
+            })
+        };
+        let frames = [done(3, 38, 41), done(3, 10, 13), done(5, 12, 17)];
+
+        let mut reader = super::SpeechStreamReader::new();
+        assert!(!reader.reported());
+        for frame in &frames[..2] {
+            assert!(reader.observe(frame));
+        }
+        assert!(reader.reported());
+
+        let mut observed = super::StreamedTranscript::default();
+        let events: Vec<_> = frames[..2]
+            .iter()
+            .map(|f| aisix_gateway::SseEvent::Data(f.to_string()))
+            .collect();
+        super::observe_speech_events(&mut observed, &events);
+        let native = observed.usage.unwrap();
+        assert_eq!(native.prompt_tokens, 3);
+        assert_eq!(native.completion_tokens, 38);
+        assert_eq!(native.upstream_total_tokens, 41);
+        assert_eq!(native.modality.completion_audio_tokens, Some(38));
+
+        assert!(reader.observe(&frames[2]));
+        assert!(reader.observe(&serde_json::json!({"type": "speech.audio.delta", "audio": "AAAA"})));
+        reader.observe(&serde_json::json!({"type": "speech.audio.done"}));
+
+        let settled = Box::new(reader).settle(true, true);
+        assert_eq!(settled.usage.prompt_tokens, 5);
+        assert_eq!(settled.usage.completion_tokens, 38);
+        assert_eq!(settled.usage.upstream_total_tokens, 41);
+        assert_eq!(settled.usage.modality.completion_audio_tokens, Some(38));
+        assert_eq!(settled.charged_tokens, 0);
     }
 
     /// gpt-4o-transcribe with a non-default `response_format` can return

@@ -952,7 +952,7 @@ async fn dispatch(
     };
     crate::usage_attr::note_failure_request(snapshot, || capture(&readable_body));
     let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
-    let metering = metering_protocol(protocol, raw_shape, &path);
+    let metering = forwarded_metering_protocol(protocol, raw_shape, &path, &url);
     // The alias the caller addressed, for the usage event's attribution.
     let requested_model = body_model_name(&readable_body);
     facts.metering = metering;
@@ -2374,6 +2374,7 @@ enum Metering {
     Completions,
     Embeddings,
     Images,
+    Speech,
     Rerank,
     /// DashScope's native service envelope: read by its own adapter, and
     /// outside the LLM tier because no typed endpoint serves it.
@@ -2408,6 +2409,9 @@ fn metering_protocol(
     if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
         return Metering::Images;
     }
+    if path.ends_with("/audio/speech") {
+        return Metering::Speech;
+    }
     // Counts tokens and generates nothing, whatever envelope it is asked in.
     if path.ends_with("/messages/count_tokens") || path.ends_with("/responses/input_tokens") {
         return Metering::Opaque;
@@ -2424,6 +2428,33 @@ fn metering_protocol(
         PassthroughProtocol::AnthropicMessages => Metering::Anthropic,
         PassthroughProtocol::OpenaiResponses => Metering::Responses,
         PassthroughProtocol::OpenaiCompletions => Metering::Completions,
+    }
+}
+
+/// Classify speech by the upstream endpoint the route actually forwards to,
+/// which can differ from the caller's path. Other path-specific
+/// classifications keep reading the inbound path.
+fn forwarded_metering_protocol(
+    protocol: PassthroughProtocol,
+    raw_shape: Option<RawUsageShape>,
+    inbound_path: &str,
+    upstream_url: &str,
+) -> Metering {
+    let inbound = metering_protocol(protocol, raw_shape, inbound_path);
+    let Ok(upstream) = Url::parse(upstream_url) else {
+        return inbound;
+    };
+    let forwarded = metering_protocol(protocol, raw_shape, upstream.path());
+    if forwarded == Metering::Speech {
+        return Metering::Speech;
+    }
+    if matches!(inbound, Metering::Embeddings | Metering::Images) {
+        return inbound;
+    }
+    if forwarded == Metering::Speech || inbound == Metering::Speech {
+        forwarded
+    } else {
+        inbound
     }
 }
 
@@ -4573,6 +4604,9 @@ impl PassthroughUsage {
     /// endpoint for the metered protocol charges for the same usage. Where no
     /// typed endpoint serves it, the upstream's total counts as on chat.
     fn charged_tokens(self, metering: Metering) -> u64 {
+        if metering == Metering::Speech {
+            return 0;
+        }
         let reported_total = match metering {
             Metering::Chat
             | Metering::Anthropic
@@ -4581,7 +4615,7 @@ impl PassthroughUsage {
             | Metering::DashscopeNative
             | Metering::OpaqueJson
             | Metering::Opaque => self.upstream_total_tokens.unwrap_or(0),
-            Metering::Completions | Metering::Images | Metering::Rerank => 0,
+            Metering::Completions | Metering::Images | Metering::Speech | Metering::Rerank => 0,
         };
         crate::chat::cache_inclusive_total(
             u64::from(reported_total),
@@ -4728,6 +4762,7 @@ impl StreamRecord {
             Metering::Completions => Box::new(crate::completions::CompletionStreamReader::new(
                 model, request,
             )),
+            Metering::Speech => Box::new(crate::audio::SpeechStreamReader::new()),
             Metering::Embeddings
             | Metering::Images
             | Metering::Rerank
@@ -4783,6 +4818,8 @@ impl StreamRecord {
         let error = self.metering != Metering::Responses && chat_in_band_error(event).is_some();
         self.recognised |= self.reader.observe(event) && !error;
         self.ended |= event.get("type").and_then(|t| t.as_str()) == Some("message_stop")
+            || (self.metering == Metering::Speech
+                && event.get("type").and_then(|t| t.as_str()) == Some("speech.audio.done"))
             || crate::responses::is_terminal_response_event(event);
     }
 
@@ -4899,7 +4936,7 @@ async fn observe_buffered_response(
     body: &[u8],
     call: Option<crate::token_estimate::RelayedCall<'_>>,
 ) -> BufferedResponseObservation {
-    if metering == Metering::Opaque {
+    if matches!(metering, Metering::Opaque | Metering::Speech) {
         return BufferedResponseObservation::default();
     }
     if metering == Metering::OpaqueJson {
@@ -6974,6 +7011,7 @@ fn frame_event(
 ) -> Option<serde_json::Value> {
     let wanted = protocol != PassthroughProtocol::Raw
         || metering == Metering::DashscopeNative
+        || metering == Metering::Speech
         || is_usage_labelled_frame(frame);
     let payload = wanted.then(|| crate::redact::frame_payload(frame))??;
     serde_json::from_str(payload.trim()).ok()
@@ -6991,7 +7029,7 @@ fn read_frame(
     frame: &[u8],
     // The frame's [`frame_event`].
     event: Option<&serde_json::Value>,
-    record: Option<&mut StreamRecord>,
+    mut record: Option<&mut StreamRecord>,
 ) -> (
     crate::held_content::Parts,
     Option<PassthroughUsage>,
@@ -7030,11 +7068,20 @@ fn read_frame(
             // turn a valid deeply nested escaped string into raw source text
             // and let it bypass an output guardrail.
             if let Some(v) = event {
+                if metering == Metering::Speech {
+                    if let Some(record) = record.as_deref_mut() {
+                        record.observe(v);
+                    }
+                }
                 // A DashScope native stream reports cumulative usage on its
                 // frames; any other opaque stream only on a frame the server
                 // labelled a usage report.
                 let report = if metering == Metering::DashscopeNative {
                     v.get("usage").and_then(|u| dashscope_native_usage(u, true))
+                } else if metering == Metering::Speech {
+                    crate::audio::speech_done_usage(v)
+                        .as_ref()
+                        .map(PassthroughUsage::from_stats)
                 } else if usage_labelled {
                     agent_token_usage(v)
                 } else {
@@ -13494,6 +13541,444 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             assert_eq!(record.usage.completion_tokens, completion);
             assert_eq!(record.charged_tokens, u64::from(7 + completion));
             assert!(!record.usage_estimated);
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_sse_passthrough_records_usage_without_charging_tpm() {
+        let req = Bytes::from_static(
+            br#"{"model":"gpt-4o-mini-tts","input":"hello","voice":"alloy","stream_format":"sse"}"#,
+        );
+        let metering = metering_protocol(detect_protocol(&req), None, "/v1/audio/speech");
+        assert_eq!(metering, Metering::Speech);
+
+        let mut record = StreamRecord::new(metering, "gpt-4o-mini-tts", &req).unwrap();
+        record.observe(&serde_json::json!({
+            "type": "speech.audio.delta",
+            "audio": "AAAA"
+        }));
+        assert!(!record.reader.reported());
+        assert!(!record.ended);
+
+        record.observe(&serde_json::json!({
+            "type": "speech.audio.done",
+            "usage": {"input_tokens": 3, "output_tokens": 38, "total_tokens": 41}
+        }));
+        assert!(record.reader.reported());
+        assert!(record.ended);
+
+        let settled = record.reader.settle(true, true);
+        assert_eq!(settled.usage.prompt_tokens, 3);
+        assert_eq!(settled.usage.completion_tokens, 38);
+        assert_eq!(settled.usage.upstream_total_tokens, 41);
+        assert_eq!(settled.usage.modality.completion_audio_tokens, Some(38));
+        assert_eq!(settled.charged_tokens, 0);
+        assert!(!settled.usage_estimated);
+        assert_eq!(
+            PassthroughUsage::from_stats(&settled.usage).charged_tokens(Metering::Speech),
+            0
+        );
+
+        // Binary buffered speech response carries no usage.
+        assert_eq!(response_usage(Metering::Speech, b"ID3\x03\x00"), None);
+    }
+
+    #[test]
+    fn forwarded_speech_overrides_inbound_embeddings_and_images() {
+        for body in [SPEECH_TYPED_REQUEST, SPEECH_RAW_REQUEST] {
+            let request = Bytes::from_static(body.as_bytes());
+            let protocol = detect_protocol(&request);
+            let raw_shape = detect_raw_usage_shape(protocol, &request);
+            for (inbound, expected) in [
+                ("/voice/embeddings", Metering::Embeddings),
+                ("/voice/images/generations", Metering::Images),
+                ("/voice/images/edits", Metering::Images),
+            ] {
+                let metering = forwarded_metering_protocol(
+                    protocol,
+                    raw_shape,
+                    inbound,
+                    "https://upstream.example/v1/audio/speech/?trace=1",
+                );
+                assert_eq!(metering, Metering::Speech, "{inbound}");
+                let mut record = StreamRecord::new(metering, "m", &request)
+                    .expect("forwarded speech must have a usage reader");
+                let done = SPEECH_DONE.as_bytes();
+                let event = frame_event(protocol, metering, done);
+                read_frame(protocol, metering, done, event.as_ref(), Some(&mut record));
+                assert!(record.reader.reported());
+                let settled = record.reader.settle(true, true);
+                assert_eq!(settled.usage.prompt_tokens, 3);
+                assert_eq!(settled.usage.completion_tokens, 38);
+                assert_eq!(settled.usage.upstream_total_tokens, 41);
+                assert_eq!(settled.charged_tokens, 0);
+
+                for upstream in [
+                    "https://upstream.example/v1/embeddings",
+                    "https://upstream.example/v1/images/generations",
+                    "https://upstream.example/v1/chat/completions?target=/v1/audio/speech",
+                    "not a url",
+                ] {
+                    let metering =
+                        forwarded_metering_protocol(protocol, raw_shape, inbound, upstream);
+                    assert_eq!(metering, expected, "{inbound} -> {upstream}");
+                    assert!(StreamRecord::new(metering, "m", &request).is_none());
+                }
+            }
+        }
+    }
+
+    const SPEECH_DELTA: &str =
+        "event: speech.audio.delta\ndata: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\n";
+    const SPEECH_DONE: &str = concat!(
+        "event: speech.audio.done\n",
+        "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}\n\n",
+    );
+    const SPEECH_TYPED_REQUEST: &str =
+        r#"{"model":"gpt-4o-mini-tts","input":"hello","voice":"alloy","stream_format":"sse"}"#;
+    const SPEECH_RAW_REQUEST: &str =
+        r#"{"model":"gpt-4o-mini-tts","text":"hello","voice":"alloy","stream_format":"sse"}"#;
+    const SPEECH_CHAT_REQUEST: &str =
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}"#;
+
+    #[tokio::test]
+    async fn speech_terminal_event_ends_only_speech_streams() {
+        let done = serde_json::json!({
+            "type": "speech.audio.done",
+            "usage": {"input_tokens": 3, "output_tokens": 38, "total_tokens": 41}
+        });
+        let request = Bytes::from_static(b"{}");
+        for metering in [
+            Metering::Speech,
+            Metering::Chat,
+            Metering::Anthropic,
+            Metering::Responses,
+            Metering::Completions,
+        ] {
+            let mut record = StreamRecord::new(metering, "m", &request).unwrap();
+            record.observe(&done);
+            assert_eq!(record.ended, metering == Metering::Speech, "{metering:?}");
+            assert_eq!(
+                record.complete(),
+                metering == Metering::Speech,
+                "{metering:?}"
+            );
+        }
+
+        let mut chat = StreamRecord::new(Metering::Chat, "m", &request).unwrap();
+        chat.observe(&serde_json::json!({"type": "message_stop"}));
+        assert!(chat.complete());
+
+        let frame = b"data: [DONE]\n\n";
+        let mut chat = StreamRecord::new(Metering::Chat, "m", &request).unwrap();
+        let event = frame_event(PassthroughProtocol::OpenaiChat, Metering::Chat, frame);
+        read_frame(
+            PassthroughProtocol::OpenaiChat,
+            Metering::Chat,
+            frame,
+            event.as_ref(),
+            Some(&mut chat),
+        );
+        assert!(chat.complete());
+    }
+
+    #[tokio::test]
+    async fn raw_and_typed_speech_frames_record_usage_and_end_the_stream() {
+        for body in [SPEECH_TYPED_REQUEST, SPEECH_RAW_REQUEST] {
+            let request = Bytes::from_static(body.as_bytes());
+            let protocol = detect_protocol(&request);
+            let raw_shape = detect_raw_usage_shape(protocol, &request);
+            let metering = metering_protocol(protocol, raw_shape, "/v1/audio/speech");
+            assert_eq!(metering, Metering::Speech);
+
+            let mut record = StreamRecord::new(metering, "gpt-4o-mini-tts", &request).unwrap();
+            let delta = SPEECH_DELTA.as_bytes();
+            let event = frame_event(protocol, metering, delta);
+            let (parts, _, _) =
+                read_frame(protocol, metering, delta, event.as_ref(), Some(&mut record));
+            assert!(!record.ended);
+            assert!(!record.reader.reported());
+            if protocol == PassthroughProtocol::Raw {
+                assert_eq!(parts.scan, "speech.audio.delta\nAAAA");
+            }
+
+            let done = SPEECH_DONE.as_bytes();
+            let event = frame_event(protocol, metering, done);
+            assert!(event.is_some(), "{protocol:?}");
+            read_frame(protocol, metering, done, event.as_ref(), Some(&mut record));
+            assert!(record.ended, "{protocol:?}");
+            assert!(record.reader.reported(), "{protocol:?}");
+            let settled = record.reader.settle(true, true);
+            assert_eq!(settled.usage.prompt_tokens, 3);
+            assert_eq!(settled.usage.completion_tokens, 38);
+            assert_eq!(settled.charged_tokens, 0);
+        }
+        assert_eq!(
+            detect_protocol(SPEECH_RAW_REQUEST.as_bytes()),
+            PassthroughProtocol::Raw
+        );
+        assert_eq!(
+            detect_protocol(SPEECH_TYPED_REQUEST.as_bytes()),
+            PassthroughProtocol::OpenaiResponses
+        );
+        // Other raw streams still parse only labelled usage frames.
+        assert!(frame_event(
+            PassthroughProtocol::Raw,
+            Metering::Opaque,
+            SPEECH_DONE.as_bytes()
+        )
+        .is_none());
+    }
+
+    struct SpeechRouteFixture {
+        state: crate::ProxyState,
+        app: axum::Router,
+        rx: tokio::sync::mpsc::Receiver<aisix_obs::UsageEvent>,
+    }
+
+    impl SpeechRouteFixture {
+        fn new(upstream: &str) -> Self {
+            use aisix_obs::UsageSink;
+
+            let snap = AisixSnapshot::new();
+            snap.provider_keys
+                .insert(provider_key_entry("http://unused"));
+            let mut key = apikey_entry("sk-caller", Some(&["*"]));
+            key.value.rate_limit = Some(aisix_core::RateLimit {
+                tpm: Some(1000),
+                ..Default::default()
+            });
+            snap.apikeys.insert(key);
+            snap.passthrough_routes.insert(inject_route(upstream));
+            for (id, prefix, target) in [
+                (
+                    "route-rewritten-chat",
+                    "/audio/speech",
+                    "/v1/chat/completions",
+                ),
+                ("route-rewritten-speech", "/tts", "/v1/audio/speech"),
+            ] {
+                snap.passthrough_routes.insert(route_entry(
+                    id,
+                    serde_json::json!({
+                        "name": id,
+                        "path_prefix": prefix,
+                        "target_url": format!("{upstream}{target}"),
+                        "provider_key_id": PK_ID
+                    }),
+                ));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let state =
+                crate::ProxyState::new(SnapshotHandle::new(snap), Arc::new(Hub::new()), &cfg())
+                    .without_cache()
+                    .with_usage_sink(UsageSink::new(tx));
+            let app = crate::build_router(state.clone());
+            Self { state, app, rx }
+        }
+
+        async fn send(
+            &mut self,
+            uri: &str,
+            body: &'static str,
+        ) -> (Result<Bytes, axum::Error>, aisix_obs::UsageEvent) {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", "Bearer sk-caller")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let resp = self.app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let bytes = to_bytes(resp.into_body(), 1 << 20).await;
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), self.rx.recv())
+                .await
+                .expect("usage event was never emitted")
+                .expect("usage_sink sender dropped");
+            (bytes, event)
+        }
+
+        async fn tpm_used(&self) -> u64 {
+            let limits = aisix_core::RateLimit {
+                tpm: Some(1000),
+                ..Default::default()
+            };
+            self.state
+                .limiter
+                .peek("k-1", &limits)
+                .await
+                .expect("the caller has a TPM limit")
+                .tpm_used
+        }
+    }
+
+    const SPEECH_CHAT_SSE: &str = concat!(
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",",
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",",
+        "\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7,\"total_tokens\":12}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn http_passthrough_speech_sse_emits_usage_without_consuming_tpm() {
+        let sse = format!("{SPEECH_DELTA}{SPEECH_DONE}");
+        let upstream = MockServer::builder().start().await;
+        Mock::given(wm_method("POST"))
+            .and(wm_path("/v1/audio/speech"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
+            .mount(&upstream)
+            .await;
+        Mock::given(wm_method("POST"))
+            .and(wm_path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(SPEECH_CHAT_SSE, "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+        let mut fixture = SpeechRouteFixture::new(&upstream.uri());
+
+        for (uri, body) in [
+            (
+                "/passthrough/openai/v1/audio/speech?trace=1",
+                SPEECH_TYPED_REQUEST,
+            ),
+            ("/passthrough/openai/v1/audio/speech", SPEECH_RAW_REQUEST),
+            ("/tts", SPEECH_TYPED_REQUEST),
+        ] {
+            let (bytes, event) = fixture.send(uri, body).await;
+            assert_eq!(bytes.unwrap().as_ref(), sse.as_bytes());
+            assert_eq!(event.status_code, 200, "{uri}: {event:?}");
+            assert_eq!(event.prompt_tokens, 3, "{uri}: {event:?}");
+            assert_eq!(event.completion_tokens, 38, "{uri}: {event:?}");
+            assert_eq!(event.total_tokens, 41, "{uri}: {event:?}");
+            assert_eq!(event.modality_tokens.completion_audio_tokens, Some(38));
+            assert!(!event.usage_estimated, "{uri}: {event:?}");
+            assert_eq!(fixture.tpm_used().await, 0, "{uri}");
+        }
+
+        // The same limiter does charge a chat stream, so the zero above is
+        // the speech exemption and not an unobserved limiter bucket.
+        let (_, chat) = fixture
+            .send(
+                "/passthrough/openai/v1/chat/completions",
+                SPEECH_CHAT_REQUEST,
+            )
+            .await;
+        assert_eq!(chat.prompt_tokens, 5, "{chat:?}");
+        assert_eq!(chat.completion_tokens, 7, "{chat:?}");
+        assert_eq!(fixture.tpm_used().await, 12);
+    }
+
+    #[tokio::test]
+    async fn rewritten_speech_path_to_chat_is_metered_and_charged_as_chat() {
+        for streamed in [false, true] {
+            let upstream = MockServer::builder().start().await;
+            let response = if streamed {
+                ResponseTemplate::new(200).set_body_raw(SPEECH_CHAT_SSE, "text/event-stream")
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "c1",
+                    "object": "chat.completion",
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "hi"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+                }))
+            };
+            Mock::given(wm_method("POST"))
+                .and(wm_path("/v1/chat/completions"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&upstream)
+                .await;
+            let mut fixture = SpeechRouteFixture::new(&upstream.uri());
+            let (bytes, event) = fixture
+                .send("/audio/speech?target=/v1/audio/speech", SPEECH_CHAT_REQUEST)
+                .await;
+            assert!(bytes.is_ok());
+            assert_eq!(event.prompt_tokens, 5, "streamed={streamed}: {event:?}");
+            assert_eq!(event.completion_tokens, 7, "streamed={streamed}: {event:?}");
+            assert_eq!(fixture.tpm_used().await, 12, "streamed={streamed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_after_speech_done_is_reported_unless_the_stream_is_speech() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (uri, body, speech) in [
+            (
+                "/passthrough/openai/v1/audio/speech",
+                SPEECH_TYPED_REQUEST,
+                true,
+            ),
+            (
+                "/passthrough/openai/v1/audio/speech",
+                SPEECH_RAW_REQUEST,
+                true,
+            ),
+            (
+                "/passthrough/openai/v1/chat/completions",
+                SPEECH_CHAT_REQUEST,
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // Read the request before answering and closing the connection.
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if request.len() >= end + 4 + body.len() {
+                            break;
+                        }
+                    }
+                }
+                let frames = if speech {
+                    format!("{SPEECH_DELTA}{SPEECH_DONE}")
+                } else {
+                    format!(
+                        "data: {{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"hi\"}},\"finish_reason\":null}}]}}\n\n{SPEECH_DONE}"
+                    )
+                };
+                let chunk = format!("{:x}\r\n{frames}\r\n", frames.len());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                socket.write_all(chunk.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // Dropping the socket before the final chunk breaks the stream.
+            });
+
+            let mut fixture = SpeechRouteFixture::new(&format!("http://{addr}"));
+            let (bytes, event) = fixture.send(uri, body).await;
+            server.await.unwrap();
+            if speech {
+                assert!(bytes.is_ok(), "{uri}: {bytes:?}");
+                assert_eq!(event.status_code, 200, "{event:?}");
+                assert_eq!(event.prompt_tokens, 3, "{event:?}");
+                assert_eq!(event.completion_tokens, 38, "{event:?}");
+            } else {
+                assert!(bytes.is_err(), "the caller must see the upstream failure");
+                assert_ne!(event.status_code, 200, "{event:?}");
+            }
         }
     }
 
