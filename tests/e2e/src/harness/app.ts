@@ -151,6 +151,16 @@ export interface AppOverrides {
    */
   binaryDefaultLogLevel?: boolean;
   /**
+   * `observability.log_format`. Omitted, the binary uses its own default
+   * (`"text"`).
+   */
+  logFormat?: "text" | "json";
+  /**
+   * `observability.log_output`. Omitted, the binary uses its own default
+   * (`"stderr"`).
+   */
+  logOutput?: "stderr" | "stdout";
+  /**
    * `observability.access_log`. Defaults to `true`, the binary's own
    * default; only a spec whose subject is the switch turns it off.
    */
@@ -269,6 +279,10 @@ export interface SpawnedApp {
    * instead of sleeping.
    */
   output(): string;
+  /** Raw stdout captured so far. */
+  stdout(): string;
+  /** Raw stderr captured so far. */
+  stderr(): string;
   /**
    * Stop reading the binary's stdout/stderr, leaving its log pipe to
    * fill exactly as a container runtime's log shim does while kubelet
@@ -475,6 +489,8 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     observability: {
       service_name: "aisix-e2e",
       ...(overrides.binaryDefaultLogLevel ? {} : { log_level: overrides.logLevel ?? "warn" }),
+      ...(overrides.logFormat !== undefined ? { log_format: overrides.logFormat } : {}),
+      ...(overrides.logOutput !== undefined ? { log_output: overrides.logOutput } : {}),
       access_log: overrides.accessLog ?? true,
       metrics: {
         prometheus: {
@@ -565,12 +581,21 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
   });
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
 
+  let outputBuf = "";
+  let stdoutBuf = "";
   let stderrBuf = "";
-  const drain = (c: Buffer) => {
-    stderrBuf += c.toString("utf8");
+  const drainStderr = (c: Buffer) => {
+    const chunk = c.toString("utf8");
+    stderrBuf += chunk;
+    outputBuf += chunk;
   };
-  child.stderr?.on("data", drain);
-  child.stdout?.on("data", drain);
+  const drainStdout = (c: Buffer) => {
+    const chunk = c.toString("utf8");
+    stdoutBuf += chunk;
+    outputBuf += chunk;
+  };
+  child.stderr?.on("data", drainStderr);
+  child.stdout?.on("data", drainStdout);
   let exitErr: string | undefined;
   // Reject the readiness wait the moment the binary exits non-zero, so
   // an intentional boot failure (e.g. a malformed resources file)
@@ -655,7 +680,7 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     }
     await cleanup(fileMode ? undefined : etcd, etcdPrefix, dir);
     throw new Error(
-      `${(err as Error).message}\n  binary state: ${detail}${killErr}\n  stderr:\n${stderrBuf}`,
+      `${(err as Error).message}\n  binary state: ${detail}${killErr}\n  stderr:\n${outputBuf}`,
     );
   }
 
@@ -670,19 +695,25 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     pid: child.pid!,
     resourcesPath,
     output() {
+      return outputBuf;
+    },
+    stdout() {
+      return stdoutBuf;
+    },
+    stderr() {
       return stderrBuf;
     },
     holdLogSink() {
       // `pause()` alone is not enough: a `data` listener puts the stream
       // in flowing mode and keeps reading the fd.
-      child.stderr?.off("data", drain);
-      child.stdout?.off("data", drain);
+      child.stderr?.off("data", drainStderr);
+      child.stdout?.off("data", drainStdout);
       child.stderr?.pause();
       child.stdout?.pause();
     },
     releaseLogSink() {
-      child.stderr?.on("data", drain);
-      child.stdout?.on("data", drain);
+      child.stderr?.on("data", drainStderr);
+      child.stdout?.on("data", drainStdout);
       child.stderr?.resume();
       child.stdout?.resume();
     },

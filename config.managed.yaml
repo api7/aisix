@@ -217,6 +217,14 @@ observability:
   # WARN and above. Raise it to "info" to see lifecycle and per-call lines
   # while diagnosing. `RUST_LOG`, when set, replaces this value.
   log_level: "warn"
+  # Encoding of process and access log lines: "text" (default) or "json"
+  # (single-line JSON per event). Override with AISIX_OBSERVABILITY__LOG_FORMAT.
+  log_format: "text"
+  # Output stream for process and access log lines: "stderr" (default) or
+  # "stdout". Container log drivers such as journald tag stderr as error
+  # priority and stdout as info priority. Override with
+  # AISIX_OBSERVABILITY__LOG_OUTPUT.
+  log_output: "stderr"
   # One access-log line ("proxy request completed") per request, whatever the
   # log level or `RUST_LOG`. false turns the access log off; every other log
   # line is unaffected.

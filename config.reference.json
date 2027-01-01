@@ -62,7 +62,9 @@
           ]
         }
       },
+      "log_format": "text",
       "log_level": "warn",
+      "log_output": "stderr",
       "metrics": {
         "buckets": {
           "a2a_ttfb": null,
