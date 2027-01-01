@@ -70,9 +70,11 @@ use aisix_core::snapshot::SnapshotHandle;
 use aisix_core::{AisixSnapshot, ConfigStatus};
 use aisix_obs::Metrics;
 use aisix_proxy::{LivezState, ModelRuntimeStatusTracker};
+use axum::http::header;
 use axum::routing::{get, post};
 use axum::{http::StatusCode, response::Response, Router};
 use std::sync::Arc;
+use tower_http::set_header::SetResponseHeaderLayer;
 
 /// Shared state for the dedicated metrics/status listener: the Prometheus
 /// [`Metrics`] handle, the load-observability [`ConfigStatus`], and the
@@ -101,6 +103,16 @@ pub struct ModelsStatusState {
 pub fn admin_openapi_json() -> &'static str {
     openapi::merged_openapi()
 }
+
+/// Product token emitted in the `Server` response header. Format follows
+/// RFC 9110 §10.2.4 (`product/version`) and matches the data plane's
+/// token (see `aisix-proxy`): the release tag on release builds,
+/// `dev+sha-<sha>` or `dev` otherwise.
+static SERVER_HEADER_VALUE: std::sync::LazyLock<axum::http::HeaderValue> =
+    std::sync::LazyLock::new(|| {
+        axum::http::HeaderValue::from_str(&format!("AISIX/{}", &*aisix_core::BUILD_VERSION))
+            .expect("build version must be a valid ASCII header value")
+    });
 
 pub fn build_router(state: AdminState) -> Router {
     // Eagerly build the merged OpenAPI doc so any panic in schema
@@ -213,7 +225,15 @@ pub fn build_router(state: AdminState) -> Router {
             post(playground_handler::playground_chat_completions),
         );
 
-    router.with_state(state)
+    router
+        .with_state(state)
+        // `overriding` so the gateway's identity is authoritative on every
+        // admin response (including 401/404 and the in-process playground
+        // forward), and no upstream `Server` token can leak through.
+        .layer(SetResponseHeaderLayer::overriding(
+            header::SERVER,
+            SERVER_HEADER_VALUE.clone(),
+        ))
 }
 
 /// Build the router for the **dedicated** metrics/status listener — the
@@ -257,6 +277,10 @@ pub fn metrics_router(
         .route("/status/ready", get(status_ready_handler))
         .route("/status/models", get(status_models_handler))
         .with_state(state)
+        .layer(SetResponseHeaderLayer::overriding(
+            header::SERVER,
+            SERVER_HEADER_VALUE.clone(),
+        ))
 }
 
 /// Prometheus scrape handler. Reflects the live config load-observability
@@ -1641,5 +1665,88 @@ mod tests {
             resp.headers().get("deprecation").is_none(),
             "playground must NOT carry a Deprecation header"
         );
+    }
+    #[tokio::test]
+    async fn admin_responses_carry_server_header() {
+        let app = build_router(build_state());
+        let livez = run(
+            app.clone(),
+            Request::builder()
+                .uri("/livez")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(livez.status(), StatusCode::OK);
+        let server = livez
+            .headers()
+            .get(axum::http::header::SERVER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            server,
+            format!("AISIX/{}", &*aisix_core::BUILD_VERSION),
+            "admin responses must carry the gateway identity"
+        );
+
+        let unauth = run(
+            app,
+            Request::builder()
+                .uri("/admin/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let all: Vec<_> = unauth
+            .headers()
+            .get_all(axum::http::header::SERVER)
+            .iter()
+            .collect();
+        assert_eq!(
+            all.len(),
+            1,
+            "exactly one Server value expected; got {all:?}"
+        );
+        let server = all[0].to_str().unwrap();
+        assert!(
+            server.starts_with("AISIX/"),
+            "401 response must carry the gateway identity; got {server:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_listener_responses_carry_server_header() {
+        use aisix_obs::Metrics;
+
+        let app = metrics_router(
+            Arc::new(Metrics::new(false)),
+            aisix_core::ConfigStatus::new(aisix_core::SourceKind::Etcd),
+            &PrometheusConfig {
+                enabled: true,
+                path: "/metrics".into(),
+                addr: "0.0.0.0:9090".into(),
+            },
+            empty_models_status(),
+            Arc::new(|| true),
+            Arc::default(),
+        );
+        for uri in ["/metrics", "/status/ready"] {
+            let resp = run(
+                app.clone(),
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            let server = resp
+                .headers()
+                .get(axum::http::header::SERVER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(
+                server,
+                format!("AISIX/{}", &*aisix_core::BUILD_VERSION),
+                "{uri} must carry the gateway identity"
+            );
+        }
     }
 }
