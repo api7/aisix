@@ -24,6 +24,8 @@ const CALLER = "sk-stalled-client";
 const STALL_S = 2;
 const HEADERS = { authorization: `Bearer ${CALLER}`, "content-type": "application/json" };
 const FLOOD_CHUNKS = 200;
+// 64 MiB. By default, Linux lets the socket buffers on the way take up to 40 MiB.
+const HUGE_CHUNKS = 1024;
 const CHUNK_TEXT = "x".repeat(64 * 1024);
 
 const sse = (content: string) =>
@@ -35,10 +37,10 @@ const sse = (content: string) =>
     choices: [{ index: 0, delta: { content }, finish_reason: null }],
   })}\n\n`;
 
-/**
- * `flood` streams 12 MiB as fast as it is taken, `endless` does so until it is cut;
- * `silent` pauses for twice the stall limit.
- */
+/** When the upstream last wrote a part of `flood` or `huge`. */
+let writtenAt = 0;
+
+/** `flood` and `huge` stream as fast as they are taken; `silent` pauses for twice the stall limit. */
 async function answer(prompt: string, res: ServerResponse): Promise<void> {
   if (prompt === "plain") {
     res.writeHead(200, { "content-type": "application/json" }).end(
@@ -59,8 +61,9 @@ async function answer(prompt: string, res: ServerResponse): Promise<void> {
     await sleep(STALL_S * 2_000);
     res.write(sse("after"));
   } else {
-    const chunks = prompt === "endless" ? Infinity : FLOOD_CHUNKS;
+    const chunks = prompt === "huge" ? HUGE_CHUNKS : FLOOD_CHUNKS;
     for (let i = 0; i < chunks && !res.destroyed; i++) {
+      writtenAt = Date.now();
       if (!res.write(sse(CHUNK_TEXT))) await Promise.race([once(res, "drain"), once(res, "close")]);
     }
   }
@@ -191,9 +194,9 @@ api_keys:
   }, 30_000);
 
   test("a response nobody reads ends its upstream call", async () => {
-    // Not `flood`: the socket buffers on the way can hold all of it, and an
-    // upstream call that is over is never cut.
-    const body = chatBody("endless");
+    // Not `flood`: the socket buffers can take all of it, and an upstream that
+    // is done has no call left to cut.
+    const body = chatBody("huge");
     const { socket } = await dial();
     socket.pause();
     const cuts = cutAt.length;
@@ -201,11 +204,14 @@ api_keys:
     socket.write(head("/v1/chat/completions", body.length) + body);
     await waitConfigPropagation(async () => cutAt.length > cuts, 15_000);
     expect(cutAt[cuts] - startedAt).toBeGreaterThanOrEqual(STALL_S * 1000);
+    // The gateway did not read on for a client that does not.
+    expect(writtenAt - startedAt).toBeLessThan(STALL_S * 750);
     socket.destroy();
 
     // HTTP/2: the client keeps reading another stream on the connection.
     const session = connectHttp2(app.proxyUrl);
     try {
+      const unreadAt = Date.now();
       const unread = session.request({ ":method": "POST", ":path": "/v1/chat/completions", ...HEADERS });
       unread.end(body);
       unread.on("error", () => {});
@@ -219,6 +225,7 @@ api_keys:
       expect(text).toContain("after");
       expect(text).toContain("[DONE]");
       await waitConfigPropagation(async () => cutAt.length > before, 15_000);
+      expect(writtenAt - unreadAt).toBeLessThan(STALL_S * 750);
     } finally {
       session.destroy();
     }
