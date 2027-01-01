@@ -838,6 +838,20 @@ impl StreamEstimate {
     }
 }
 
+/// Loads the default encoding on a thread of its own. Loading takes tens of
+/// milliseconds, and the first estimate would otherwise do it on its request
+/// worker, where every other connection waits. An estimate that comes before
+/// the encoding is ready waits for the rest of the load; if the thread cannot
+/// be started, the first estimate loads the encoding.
+///
+/// The thread only loads and never counts: the first thread that counts with
+/// an instance keeps its fast path (see [`bpe_for`]), and that is for a worker.
+pub fn preload() {
+    let _ = std::thread::Builder::new()
+        .name("token-preload".into())
+        .spawn(tiktoken_rs::o200k_base_singleton);
+}
+
 /// tiktoken's encoding for the model, also under a vendor-prefixed name
 /// (`openai/text-embedding-3-small`).
 fn known_encoding(model: &str) -> Option<Tokenizer> {
@@ -857,21 +871,18 @@ fn known_encoding(model: &str) -> Option<Tokenizer> {
 fn bpe_for(model: &str) -> &'static CoreBPE {
     type Singleton = fn() -> &'static CoreBPE;
     thread_local! {
-        static POOL_INSTANCES: [std::cell::OnceCell<&'static CoreBPE>; 6] =
-            const { [const { std::cell::OnceCell::new() }; 6] };
+        static POOL_INSTANCES: [std::cell::OnceCell<&'static CoreBPE>; 5] =
+            const { [const { std::cell::OnceCell::new() }; 5] };
     }
     let (slot, singleton, build): (usize, Singleton, fn() -> Result<CoreBPE, _>) =
         match known_encoding(model) {
-            Some(Tokenizer::O200kHarmony) => (
-                0,
-                tiktoken_rs::o200k_harmony_singleton,
-                tiktoken_rs::o200k_harmony,
-            ),
             // The newest encoding splits non-Latin text much as current
             // open-weight tokenizers do; `cl100k_base` counts Chinese
-            // 13-18% too high against them.
-            Some(Tokenizer::O200kBase) | None => (
-                1,
+            // 13-18% too high against them. `o200k_harmony` (gpt-oss)
+            // differs from it only in its special tokens, which counting
+            // never uses, so it takes no instance of its own.
+            Some(Tokenizer::O200kBase | Tokenizer::O200kHarmony) | None => (
+                0,
                 tiktoken_rs::o200k_base_singleton,
                 tiktoken_rs::o200k_base,
             ),
@@ -885,7 +896,7 @@ fn bpe_for(model: &str) -> &'static CoreBPE {
                 (4, tiktoken_rs::r50k_base_singleton, tiktoken_rs::r50k_base)
             }
             Some(Tokenizer::Cl100kBase) => (
-                5,
+                1,
                 tiktoken_rs::cl100k_base_singleton,
                 tiktoken_rs::cl100k_base,
             ),
@@ -1854,6 +1865,33 @@ mod tests {
             assert!(
                 std::ptr::eq(bpe_for(model), tiktoken_rs::o200k_base_singleton()),
                 "{model}"
+            );
+        }
+        // gpt-oss has an encoding of its own but shares that instance.
+        for model in ["gpt-oss-20b", "openai/gpt-oss-120b"] {
+            assert!(
+                std::ptr::eq(bpe_for(model), tiktoken_rs::o200k_base_singleton()),
+                "{model}"
+            );
+        }
+    }
+
+    /// What lets gpt-oss share the default instance: its own encoding gives
+    /// the same tokens for any plain text, spelled-out special tokens
+    /// included. An update of the library could end that.
+    #[test]
+    fn o200k_harmony_encodes_plain_text_as_o200k_base_does() {
+        for text in [
+            include_str!("token_estimate.rs"),
+            "默认词表在后台加载。數得一樣嗎？トークンを数える。토큰을 셉니다.",
+            "Считаем токены. نحسب الرموز. हम टोकन गिनते हैं। Ω≈ç√∫ 👩‍👩‍👧‍👦",
+            "<|start|>system<|message|>hi<|end|><|channel|>final<|return|><|endoftext|>",
+            "\t\t  1234567890 3.14159\r\n\r\n   don't WE'LL  \u{a0}\u{3000}x",
+        ] {
+            assert_eq!(
+                tiktoken_rs::o200k_harmony_singleton().encode_ordinary(text),
+                tiktoken_rs::o200k_base_singleton().encode_ordinary(text),
+                "{text:.40}"
             );
         }
     }

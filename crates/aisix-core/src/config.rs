@@ -785,7 +785,7 @@ pub struct ProxyConfig {
     ///
     /// Also sizes the token-estimate pool: one thread per worker, each holding
     /// one tokenizer instance per encoding it has counted with (about 17 MiB
-    /// for cl100k, 27 MiB for o200k, 39 MiB for o200k_harmony).
+    /// for cl100k, 27 MiB for o200k).
     ///
     /// Applied at startup. Changing it requires a restart.
     #[serde(default)]

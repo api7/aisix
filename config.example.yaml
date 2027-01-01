@@ -167,7 +167,7 @@ proxy:
   # than about four client connections per worker the load can be uneven
   # across workers. Also sizes the token-estimate pool: one thread per
   # worker, each holding one tokenizer instance per encoding it has counted
-  # with (about 17 MiB cl100k, 27 MiB o200k, 39 MiB o200k_harmony).
+  # with (about 17 MiB cl100k, 27 MiB o200k).
   # Applied at startup.
   # workers: 4
   # How many client connections each worker holds open. A TCP connection
