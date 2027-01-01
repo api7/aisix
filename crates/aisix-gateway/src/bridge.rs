@@ -1538,34 +1538,6 @@ impl BridgeError {
 /// (the Hub holds `Arc<dyn Bridge>` values).
 pub type ChatChunkStream = BoxStream<'static, Result<ChatChunk, BridgeError>>;
 
-/// A plain Chat Completions text event and the decoded values the
-/// gateway still needs for accounting. The JSON has no SSE framing.
-#[derive(Debug)]
-pub struct TextFrame {
-    pub data: String,
-    pub id: String,
-    pub model: String,
-    pub content: String,
-}
-
-/// OpenAI Chat can forward an already rendered text payload. Other
-/// events still use the common representation, including usage and errors.
-/// Keep the common variant inline to avoid boxing every converted delta.
-#[allow(clippy::large_enum_variant)]
-pub enum ChatEvent {
-    Chunk(ChatChunk),
-    Text(TextFrame),
-}
-
-pub type ChatEventStream = BoxStream<'static, Result<ChatEvent, BridgeError>>;
-
-impl ChatEvent {
-    pub fn from_chunks(chunks: ChatChunkStream) -> ChatEventStream {
-        use futures::StreamExt;
-        Box::pin(chunks.map(|item| item.map(Self::Chunk)))
-    }
-}
-
 /// What a platform answered an Anthropic Messages request with, in the
 /// Anthropic Messages wire itself.
 pub enum NativeMessages {
@@ -1598,19 +1570,6 @@ pub trait ChatText: Send + Sync {
         body: bytes::Bytes,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError>;
-
-    /// An unmodified Chat request and a Chat client with no output filters.
-    async fn relay_stream(
-        &self,
-        body: bytes::Bytes,
-        ctx: &BridgeContext,
-        _alias: &str,
-        _created: i64,
-    ) -> Result<ChatEventStream, BridgeError> {
-        self.send_stream(body, ctx)
-            .await
-            .map(ChatEvent::from_chunks)
-    }
 }
 
 /// Where an upstream differs from the client's Chat Completions request.

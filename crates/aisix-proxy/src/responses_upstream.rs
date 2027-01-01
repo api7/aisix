@@ -1855,17 +1855,11 @@ pub(crate) fn seal_message(message: &mut ChatMessage, key: Option<&EnvelopeKey>)
 /// [`seal_message`] for a response stream: each reasoning item, as it
 /// completes, becomes a `delta.thinking_blocks` element carrying its
 /// envelope, with the item's readable reasoning streamed so far.
-pub(crate) fn seal_stream(
-    stream: aisix_gateway::bridge::ChatEventStream,
-    key: Option<EnvelopeKey>,
-) -> aisix_gateway::bridge::ChatEventStream {
+pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> ChatChunkStream {
     let mut reasoning = String::new();
     let mut sealed: u32 = 0;
     Box::pin(stream.map(move |chunk| {
-        let mut event = chunk?;
-        let aisix_gateway::bridge::ChatEvent::Chunk(chunk) = &mut event else {
-            return Ok(event);
-        };
+        let mut chunk = chunk?;
         if let Some(text) = &chunk.delta.reasoning_content {
             reasoning.push_str(text);
         }
@@ -1875,7 +1869,7 @@ pub(crate) fn seal_stream(
             .iter()
             .any(|d| is_responses_item(&d.item))
         {
-            return Ok(event);
+            return Ok(chunk);
         }
         let (items, rest): (Vec<ReasoningDelta>, _) =
             std::mem::take(&mut chunk.delta.reasoning_blocks)
@@ -1883,7 +1877,7 @@ pub(crate) fn seal_stream(
                 .partition(|d| is_responses_item(&d.item));
         chunk.delta.reasoning_blocks = rest;
         let Some(key) = &key else {
-            return Ok(event);
+            return Ok(chunk);
         };
         if let Some(envelope) = seal(items.into_iter().map(|d| d.item).collect(), key) {
             let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
@@ -1894,7 +1888,7 @@ pub(crate) fn seal_stream(
                 .extra
                 .insert("thinking_blocks".into(), json!([block]));
         }
-        Ok(event)
+        Ok(chunk)
     }))
 }
 

@@ -15,7 +15,6 @@ mod bridge;
 pub mod cohere;
 pub mod overrides;
 pub mod reasoning;
-pub mod relay;
 pub mod remote_media;
 pub mod wire;
 
