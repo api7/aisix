@@ -117,6 +117,12 @@ const ACCESS_LOG_DIRECTIVE: &str = "aisix_obs::access_log=info";
 pub const FIPS_STATUS_TARGET: &str = "aisix::fips";
 const FIPS_STATUS_DIRECTIVE: &str = "aisix::fips=info";
 
+/// Target of startup warnings about unknown configuration keys.
+/// [`build_filter`] keeps it at `warn` whatever the level, so those warnings
+/// stay visible without bypassing the configured log format or output stream.
+pub const CONFIG_WARNING_TARGET: &str = "aisix::config";
+const CONFIG_WARNING_DIRECTIVE: &str = "aisix::config=warn";
+
 /// Whether `log_level` is a lone word that names no level. The filter syntax
 /// reads such a word as a module name, so `warning` would mean "only the
 /// module called warning" and silence everything else.
@@ -131,8 +137,9 @@ fn is_unknown_level(log_level: &str) -> bool {
 }
 
 /// The subscriber's level filter: `RUST_LOG` when set, else the
-/// configured level, with [`QUIET_TARGETS`], [`FIPS_STATUS_DIRECTIVE`] and,
-/// when the access log is on, [`ACCESS_LOG_DIRECTIVE`] applied on top.
+/// configured level, with [`QUIET_TARGETS`], [`FIPS_STATUS_DIRECTIVE`],
+/// [`CONFIG_WARNING_DIRECTIVE`] and, when the access log is on,
+/// [`ACCESS_LOG_DIRECTIVE`] applied on top.
 fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
     let level = if is_unknown_level(&cfg.log_level) {
         ObservabilityConfig::default().log_level
@@ -156,7 +163,10 @@ fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
 
 fn apply_fixed_directives(mut filter: EnvFilter, cfg: &ObservabilityConfig) -> EnvFilter {
     let access_log = cfg.access_log.then_some(ACCESS_LOG_DIRECTIVE);
-    let fixed = QUIET_TARGETS.iter().copied().chain([FIPS_STATUS_DIRECTIVE]);
+    let fixed = QUIET_TARGETS
+        .iter()
+        .copied()
+        .chain([FIPS_STATUS_DIRECTIVE, CONFIG_WARNING_DIRECTIVE]);
     for directive in fixed.chain(access_log) {
         filter = filter.add_directive(directive.parse().expect("the fixed directives are valid"));
     }
@@ -373,7 +383,8 @@ mod tests {
         assert!(named_off.contains("the access-log line"), "{named_off}");
     }
 
-    /// The FIPS status line is written at any level, and raises nothing else.
+    /// The FIPS status line and ignored-key config warnings are written at
+    /// any level, and raise nothing else.
     #[test]
     fn the_fips_status_line_is_written_whatever_the_level() {
         for base in ["warn", "error", "off"] {
@@ -386,10 +397,16 @@ mod tests {
                 .with(fmt::layer().with_ansi(false).with_writer(writer.clone()));
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(target: FIPS_STATUS_TARGET, "FIPS 140-3 mode is on");
+                tracing::warn!(target: CONFIG_WARNING_TARGET, "unknown key ignored");
+                tracing::warn!(target: "aisix", "another warning line");
                 tracing::info!(target: "aisix", "another startup line");
             });
             let logged = String::from_utf8_lossy(&writer.buf.lock().unwrap()).into_owned();
             assert!(logged.contains("FIPS 140-3 mode is on"), "{base}: {logged}");
+            assert!(logged.contains("unknown key ignored"), "{base}: {logged}");
+            if base != "warn" {
+                assert!(!logged.contains("another warning line"), "{base}: {logged}");
+            }
             assert!(!logged.contains("another startup line"), "{base}: {logged}");
         }
     }

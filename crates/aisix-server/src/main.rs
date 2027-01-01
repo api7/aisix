@@ -268,15 +268,10 @@ async fn async_main(cfg: Config) -> anyhow::Result<()> {
     // about only now, because the subscriber above is what makes a warning
     // visible at all. An ignored key is reported whatever the log level: it
     // is a misspelled setting as often as a retired one, and that is
-    // visible nowhere else — so when the level filters WARN out, it goes
-    // straight to stderr instead.
-    let warn_enabled = tracing::enabled!(tracing::Level::WARN);
+    // visible nowhere else — `CONFIG_WARNING_TARGET` keeps it enabled so it
+    // still respects the configured log format and output stream.
     for ignored in cfg.ignored_keys() {
-        if warn_enabled {
-            tracing::warn!("{ignored}");
-        } else {
-            eprintln!("WARN {ignored}");
-        }
+        tracing::warn!(target: aisix_obs::CONFIG_WARNING_TARGET, "{ignored}");
     }
     for retired in cfg.observability.retired_settings() {
         tracing::warn!("{retired}");

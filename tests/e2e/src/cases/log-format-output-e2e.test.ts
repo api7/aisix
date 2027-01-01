@@ -82,8 +82,10 @@ async function waitForStreamLine(
 }
 
 function parseLines(raw: string): Array<Record<string, any>> {
-  return raw
-    .split("\n")
+  const lines = raw.split("\n");
+  // Drop an unterminated trailing fragment when reading from a live pipe.
+  if (!raw.endsWith("\n")) lines.pop();
+  return lines
     .filter((line) => line.length > 0)
     .map((line) => JSON.parse(line) as Record<string, any>);
 }
@@ -113,9 +115,78 @@ describe("observability.log_format and observability.log_output", () => {
       "plain-text access-log line on stderr",
     );
     expect(access).toContain("status_code=200");
+    expect(access).not.toContain("\x1b[");
     expect(() => JSON.parse(access)).toThrow();
     expect(app.stderr()).toContain(BOOT_LINE);
+    expect(app.stderr()).not.toContain("\x1b[");
     expect(app.stdout()).toBe("");
+  });
+
+  test("log_format: json keeps default stderr output with empty stdout", async () => {
+    upstream = await startOpenAiUpstream({ nonStreamBody: CHAT_COMPLETION });
+    app = await spawnApp({
+      resourcesFile: resources(upstream.baseUrl),
+      logLevel: "info",
+      logFormat: "json",
+    });
+
+    const id = await chat(app);
+    await waitForStreamLine(
+      () => app!.stderr(),
+      (line) => line.includes(ACCESS_LINE) && line.includes(id),
+      "JSON access-log line on stderr",
+    );
+
+    expect(app.stderr()).not.toContain("\x1b[");
+    const access = parseLines(app.stderr()).find(
+      (entry) => entry.fields?.message === ACCESS_LINE && entry.fields?.request_id === id,
+    );
+    expect(access).toBeDefined();
+    expect(access!.fields.status_code).toBe(200);
+    expect(app.stdout()).toBe("");
+  });
+
+  test("log_output: stdout keeps default text format with empty stderr", async () => {
+    upstream = await startOpenAiUpstream({ nonStreamBody: CHAT_COMPLETION });
+    app = await spawnApp({
+      resourcesFile: resources(upstream.baseUrl),
+      logLevel: "info",
+      logOutput: "stdout",
+    });
+
+    const id = await chat(app);
+    const access = await waitForStreamLine(
+      () => app!.stdout(),
+      (line) => line.includes(ACCESS_LINE) && line.includes(`request_id="${id}"`),
+      "plain-text access-log line on stdout",
+    );
+    expect(access).toContain("status_code=200");
+    expect(access).not.toContain("\x1b[");
+    expect(() => JSON.parse(access)).toThrow();
+    expect(app.stderr()).toBe("");
+  });
+
+  test("ignored-key warnings respect log_format: json and log_output: stdout even at log_level: error", async () => {
+    app = await spawnApp({
+      resourcesFile: '_format_version: "2"\n',
+      logLevel: "error",
+      logFormat: "json",
+      logOutput: "stdout",
+      extraEnv: { AISIX_ADMIN__TSL: "on" },
+    });
+
+    await waitForStreamLine(
+      () => app!.stdout(),
+      (line) => line.includes("AISIX_ADMIN__TSL"),
+      "JSON ignored-key warning on stdout",
+    );
+    const warning = parseLines(app.stdout()).find((entry) =>
+      String(entry.fields?.message ?? "").includes("AISIX_ADMIN__TSL"),
+    );
+    expect(warning).toBeDefined();
+    expect(warning!.level).toBe("WARN");
+    expect(warning!.target).toBe("aisix::config");
+    expect(app.stderr()).toBe("");
   });
 
   test("YAML log_format: json and log_output: stdout emit single-line JSON to stdout only", async () => {
